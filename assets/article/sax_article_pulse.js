@@ -5,13 +5,50 @@
   const PLOT = 256;
   const PART_SAMPLES = 128;
   const PARTS = 3;
+  const SATURATION_OFFSET = PARTS * 3;
+  const SATURATION_BOUNDS = [[0, 2], [-.5, .5]];
   const TAU = 2 * Math.PI;
   const RESPONSE_MIN_HZ = 20;
   const RESPONSE_MAX_HZ = 20000;
   const RESPONSE_POINTS = 900;
+  const SPECTRUM_MIN_HZ = 80;
+  const SPECTRUM_MAX_HZ = 20000;
+  const SPECTRUM_FLOOR_DB = -85;
   const clamp = (x, low, high) => Math.max(low, Math.min(high, x));
   const peak = values => values.reduce((max, value) => Math.max(max, Math.abs(value)), 0);
   const pitchRatio = semitones => 2 ** (semitones / 12);
+
+  function spectrogram(signal, rate, start, end) {
+    const { fft } = globalThis.SaxTrajectoryDSP;
+    const size = 2048;
+    const columns = Math.max(2, Math.ceil((end - start) / (rate * .01)) + 1);
+    const rows = 160;
+    const levels = new Uint8Array(columns * rows);
+    const window = Float64Array.from({ length: size }, (_, i) => .5 - .5 * Math.cos(TAU * i / size));
+    const bins = Float64Array.from({ length: rows }, (_, row) =>
+      SPECTRUM_MIN_HZ * (SPECTRUM_MAX_HZ / SPECTRUM_MIN_HZ) ** (1 - row / (rows - 1)) * size / rate);
+    const halfStep = Math.sqrt(bins[0] / bins[1]);
+    const bands = Array.from(bins, bin => [Math.ceil(bin / halfStep), Math.floor(bin * halfStep)]);
+    const real = new Float64Array(size), imag = new Float64Array(size);
+    const magnitudes = new Float64Array(size / 2 + 1);
+    for (let column = 0; column < columns; column++) {
+      const first = Math.round(start + (end - start) * column / (columns - 1)) - size / 2;
+      for (let i = 0; i < size; i++) real[i] = (signal[first + i] ?? 0) * window[i];
+      imag.fill(0);
+      fft(real, imag);
+      for (let i = 0; i < magnitudes.length; i++) magnitudes[i] = Math.hypot(real[i], imag[i]);
+      for (let row = 0; row < rows; row++) {
+        const bin = bins[row], lower = Math.floor(bin), fraction = bin - lower;
+        const [firstBin, lastBin] = bands[row];
+        let magnitude = (1 - fraction) * magnitudes[lower] + fraction * magnitudes[lower + 1];
+        // Keep narrow harmonics visible where a log-frequency row spans several FFT bins.
+        for (let i = firstBin; i <= lastBin; i++) magnitude = Math.max(magnitude, magnitudes[i]);
+        const db = 20 * Math.log10(Math.max(1e-9, magnitude * 4 / size));
+        levels[row * columns + column] = Math.round(255 * clamp(1 - db / SPECTRUM_FLOOR_DB, 0, 1));
+      }
+    }
+    return { columns, rows, levels };
+  }
 
   function transposeClock(clock, first, semitones) {
     if (!semitones) return clock;
@@ -162,8 +199,10 @@
     const scheduled = pitchedSchedule(model, semitones);
     const frames = [];
     const pulses = new Float64Array(scheduled.times.length * PLOT);
+    const driveOffset = offsets[SATURATION_OFFSET] ?? 0;
+    const biasOffset = offsets[SATURATION_OFFSET + 1] ?? 0;
     for (let j = 0; j < scheduled.times.length; j++) {
-      const [width, asymmetry, k, bias, gain, delay] = scheduled.controls.subarray(j * 6, j * 6 + 6);
+      const [width, asymmetry, driveSquared, originalBias, gain, delay] = scheduled.controls.subarray(j * 6, j * 6 + 6);
       const a = 1 / width - 1;
       const raw = scheduled.atomFrames.slice(j * PART_SAMPLES, (j + 1) * PART_SAMPLES);
       for (let part = 0; part < PARTS; part++) {
@@ -182,6 +221,10 @@
       const expanded = resample(raw, FRAME);
       const real = new Float64Array(FRAME);
       const imag = new Float64Array(FRAME);
+      const k = driveOffset
+        ? clamp(Math.sqrt(driveSquared) + driveOffset, ...SATURATION_BOUNDS[0]) ** 2
+        : driveSquared;
+      const bias = clamp(originalBias + biasOffset, ...SATURATION_BOUNDS[1]);
       const drive = Math.sqrt(Math.max(k, 1e-6));
       const zero = Math.tanh(drive * bias);
       for (let i = 0; i < FRAME; i++) {
@@ -238,7 +281,7 @@
   }
 
   if (typeof module !== "undefined") {
-    module.exports = { prepare, render };
+    module.exports = { prepare, render, spectrogram };
     return;
   }
 
@@ -246,6 +289,12 @@
     importScripts("sax_trajectory_editor_dsp.js?v=parts");
     let model;
     self.onmessage = ({ data }) => {
+      if (data.spectrogram) {
+        const { signal, rate, start, end } = data.spectrogram;
+        const image = spectrogram(signal, rate, start, end);
+        self.postMessage(image, [image.levels.buffer]);
+        return;
+      }
       if (data.model) model = prepare(data.model);
       const result = render(model, data.offsets, data.semitones, data.resonatorOffsets);
       self.postMessage(result, [result.pulses.buffer, result.excitation.buffer, result.output.buffer]);
@@ -258,15 +307,24 @@
   const workerURL = document.currentScript.src;
   const data = globalThis.saxArticlePulseData;
   const dsp = globalThis.SaxTrajectoryDSP;
-  const pads = [...panel.querySelectorAll("[data-plane], [data-mode-plane]")];
+  const pads = [...panel.querySelectorAll("[data-plane], [data-mode-plane], [data-saturation-plane]")];
   const focusNote = panel.querySelector("[data-focus-note]");
   const pitch = panel.querySelector("[data-excitation-note]");
   const fullRange = panel.querySelector("[data-full-range]");
   const sectionToggles = [...panel.querySelectorAll("[data-pulse-section]")];
-  const neutralOffsets = new Array(PARTS * 3).fill(0);
+  const neutralOffsets = new Array(SATURATION_OFFSET + 2).fill(0);
   const neutralModes = new Array(data.resonatorModes.length * 2).fill(0);
   const canvases = [...panel.querySelectorAll(".pulse-demo-grid canvas")];
+  const waveformDetails = panel.querySelector("[data-waveform-details]");
   const responseCanvas = panel.querySelector("[data-resonator-response]");
+  const spectrumDetails = panel.querySelector("[data-spectrum-details]");
+  const spectrumWindow = panel.querySelector("#pulse-spectrum-window");
+  const spectrumSlot = panel.querySelector("[data-spectrum-slot]");
+  const spectrumPin = panel.querySelector("[data-spectrum-pin]");
+  const spectrumHandle = panel.querySelector("[data-spectrum-handle]");
+  const spectrumReturn = panel.querySelector("[data-spectrum-return]");
+  const spectrumCanvas = panel.querySelector("[data-spectrogram]");
+  const spectrumCursor = panel.querySelector("[data-spectrum-cursor]");
   const toggle = panel.querySelector("[data-play]");
   const sound = panel.querySelector("[data-sound]");
   const reset = panel.querySelector("[data-reset]");
@@ -274,8 +332,11 @@
   const timeSlider = panel.querySelector("[data-time-slider]");
   const time = panel.querySelector("[data-time]");
   const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
-  const format = new Intl.NumberFormat("ru", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-  const planeFormat = new Intl.NumberFormat("ru", { maximumFractionDigits: 3 });
+  const locale = document.documentElement.lang === "en" ? "en" : "ru";
+  const label = (en, ru) => locale === "en" ? en : ru;
+  const units = { hz: label("Hz", "Гц"), ms: label("ms", "мс") };
+  const format = new Intl.NumberFormat(locale, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  const planeFormat = new Intl.NumberFormat(locale, { maximumFractionDigits: 3 });
   const times = dsp.decode(data.times);
   const clock = dsp.decode(data.clock);
   const sampleIndices = Float64Array.from(clock, (_, i) => i);
@@ -294,6 +355,9 @@
   let seekingPointer = null;
   let audioContext, voice;
   let soundEnabled = false;
+  let spectrumWorker, spectrumPending, shownSpectrum;
+  let spectrumPinned = false, spectrumDrag = null;
+  const spectrumVisible = () => spectrumPinned || spectrumDetails.open;
 
   const svgNS = "http://www.w3.org/2000/svg";
   const box = { left: 51, right: 263, top: 11, bottom: 194 };
@@ -307,7 +371,7 @@
     const note = noteNames[midi % 12] + (Math.floor(midi / 12) - 1);
     focusNote.add(new Option(note + " · MIDI " + midi, midi));
     const hz = data.frequency * pitchRatio(midi - data.midi);
-    pitch.add(new Option(note + " · " + planeFormat.format(Math.round(hz * 10) / 10) + " Гц", midi));
+    pitch.add(new Option(note + " · " + planeFormat.format(Math.round(hz * 10) / 10) + " " + units.hz, midi));
   }
   focusNote.value = String(data.midi);
   pitch.value = String(data.midi);
@@ -323,11 +387,9 @@
   function renderPoint(plane, [x, y]) {
     plane.point.setAttribute("cx", plane.x(x));
     plane.point.setAttribute("cy", plane.y(y));
-    const text = plane.resonator
-      ? planeFormat.format(x) + " Гц · τ " + planeFormat.format(y) + " мс"
-      : "Часть 2 " + planeFormat.format(x) + " · часть 3 " + planeFormat.format(y);
+    const text = plane.valueLabel(x, y);
     plane.output.textContent = text;
-    plane.surface.setAttribute("aria-label", plane.label + ". " + text + ". Перемещение стрелками.");
+    plane.surface.setAttribute("aria-label", plane.label + ". " + text + ". " + label("Use the arrow keys to move the point.", "Перемещение стрелками."));
   }
 
   function drawScatter(ctx, points, index, xAt, yAt, phase, color, highlighted) {
@@ -368,16 +430,29 @@
   const noteColor = midi => "hsl(" + ((midi - 49) * 137.5 % 360) + ", 40%, 46%)";
   const planes = pads.map(pad => {
     const resonator = pad.hasAttribute("data-mode-plane");
+    const saturation = pad.hasAttribute("data-saturation-plane");
     const index = Number(resonator ? pad.dataset.modePlane : pad.dataset.plane);
     const surface = pad.querySelector("svg");
-    const plane = { surface, resonator, output: pad.querySelector("output"), label: pad.querySelector("h4").textContent };
-    const reference = resonator ? data.resonatorModes[index].slice(0, 2) : data.reference[index];
-    const indices = resonator ? [index * 2, index * 2 + 1] : [3 + index, 6 + index];
+    const plane = { surface, output: pad.querySelector("output"), label: pad.querySelector("h4").textContent };
+    const partAxes = [label("Part 2", "Часть 2"), label("Part 3", "Часть 3")];
+    const axes = resonator ? [label("Frequency (Hz)", "Частота, Гц"), "τ, " + units.ms]
+      : saturation ? ["Drive", "Bias"] : partAxes;
+    plane.valueLabel = (x, y) => {
+      if (resonator) return planeFormat.format(x) + " " + units.hz + " · τ " + planeFormat.format(y) + " " + units.ms;
+      return axes[0] + " " + planeFormat.format(x) + " · " + axes[1] + " " + planeFormat.format(y);
+    };
+    const reference = resonator ? data.resonatorModes[index].slice(0, 2)
+      : saturation ? data.saturationReference : data.reference[index];
+    const indices = resonator ? [index * 2, index * 2 + 1]
+      : saturation ? [SATURATION_OFFSET, SATURATION_OFFSET + 1] : [3 + index, 6 + index];
+    const takes = resonator ? data.resonatorPoints.map(take => ({ ...take, coordinates: take.coordinates[index] }))
+      : saturation ? data.saturationPoints : null;
     const coordinates = () => reference.map((value, axis) =>
       value + (resonator ? requestedModes : requestedOffsets)[indices[axis]]);
     const full = reference.map((ref, axis) => {
+      if (saturation) return SATURATION_BOUNDS[axis];
       if (!resonator) return data.offsetLimits[index].map(offset => ref + offset);
-      const values = data.resonatorPoints.map(take => take.coordinates[index][axis]);
+      const values = takes.map(take => take.coordinates[axis]);
       const min = Math.min(ref, ...values), max = Math.max(ref, ...values);
       const margin = Math.max((max - min) * .08, axis ? .05 : 1);
       return [Math.max(axis ? .1 : 1, min - margin), max + margin];
@@ -385,10 +460,10 @@
 
     plane.paint = () => {
       const phases = sectionToggles.filter(toggle => toggle.checked).map(toggle => toggle.dataset.pulseSection);
-      const collections = resonator ? [] : notes.flatMap(({ midi, sections }) =>
+      const collections = takes ? [] : notes.flatMap(({ midi, sections }) =>
         phases.filter(phase => sections[phase]?.length > 0)
           .map(phase => ({ midi, phase, points: sections[phase] })));
-      plane.bounds = resonator ? full : full.map(([low, high], axis) => {
+      plane.bounds = takes ? full : full.map(([low, high], axis) => {
         const value = coordinates()[axis], ref = reference[axis];
         let min = fullRange.checked ? low : Math.min(value, ref);
         let max = fullRange.checked ? high : Math.max(value, ref);
@@ -416,18 +491,19 @@
         svg(surface, "text", { x, y: box.bottom + 15, "text-anchor": "middle" }, planeFormat.format(xValue));
         svg(surface, "text", { x: box.left - 5, y: y + 3, "text-anchor": "end" }, planeFormat.format(yValue));
       }
-      svg(surface, "text", { x: 157, y: 229, "text-anchor": "middle" }, resonator ? "Частота, Гц" : "Часть 2");
-      svg(surface, "text", { transform: "translate(10 101) rotate(-90)", "text-anchor": "middle" }, resonator ? "τ, мс" : "Часть 3");
+      svg(surface, "text", { x: 157, y: 229, "text-anchor": "middle" }, axes[0]);
+      svg(surface, "text", { transform: "translate(10 101) rotate(-90)", "text-anchor": "middle" }, axes[1]);
       const selected = Number(focusNote.value);
-      if (resonator) {
-        const order = [...data.resonatorPoints.filter(take => take.midi !== selected),
-          ...data.resonatorPoints.filter(take => take.midi === selected)];
+      if (takes) {
+        const order = [...takes.filter(take => take.midi !== selected), ...takes.filter(take => take.midi === selected)];
         for (const take of order) {
-          const [frequency, tau] = take.coordinates[index];
-          const marker = svg(surface, "circle", { cx: plane.x(frequency), cy: plane.y(tau),
+          const [x, y] = take.coordinates;
+          const marker = svg(surface, "circle", { cx: plane.x(x), cy: plane.y(y),
             r: take.midi === selected ? 2.8 : 2, fill: noteColor(take.midi),
             opacity: take.midi === selected ? .82 : .42 });
-          svg(marker, "title", {}, "MIDI " + take.midi + " · тейк " + take.take);
+          const name = noteNames[take.midi % 12] + (Math.floor(take.midi / 12) - 1);
+          const title = name + " · MIDI " + take.midi + label(" · take ", " · тейк ") + take.take;
+          svg(marker, "title", {}, title + " · " + plane.valueLabel(x, y));
         }
       } else {
         const scatter = svg(surface, "foreignObject", { ...bounds, "pointer-events": "none" });
@@ -483,7 +559,7 @@
     surface.addEventListener("pointerdown", event => {
       if (!baseline || event.button !== 0) return;
       event.preventDefault();
-      surface.focus();
+      surface.focus({ preventScroll: true });
       surface.setPointerCapture(event.pointerId);
       drag(event);
     });
@@ -583,9 +659,9 @@
       ctx.moveTo(px, top);
       ctx.lineTo(px, bottom);
       ctx.stroke();
-      ctx.fillText(hz >= 1000 ? hz / 1000 + "к" : String(hz), px, bottom + 16);
+      ctx.fillText(hz >= 1000 ? hz / 1000 + label("k", "к") : String(hz), px, bottom + 16);
     }
-    ctx.fillText("Частота, Гц", (left + right) / 2, height - 7);
+    ctx.fillText(label("Frequency (Hz)", "Частота, Гц"), (left + right) / 2, height - 7);
     ctx.textAlign = "right";
     for (let db = minimum; db <= maximum; db += 10) {
       const py = y(db);
@@ -596,7 +672,7 @@
       ctx.stroke();
       ctx.fillText(String(db), left - 6, py + 4);
     }
-    ctx.fillText("дБ", left - 6, bottom + 16);
+    ctx.fillText(label("dB", "дБ"), left - 6, bottom + 16);
     for (const [values, color, dash, lineWidth] of [
       [edited, "#ae4a18", [], 2.6], [original, "#254f66", [5, 4], 1.55],
     ]) {
@@ -613,8 +689,116 @@
     }
   }
 
-  function draw() {
-    if (!baseline) return;
+  const spectrumColors = ["#14132a", "#413573", "#6c4e91", "#b9627b", "#e89462", "#fff2ad"];
+
+  function spectrumRaster({ columns, rows, levels }) {
+    const bitmap = document.createElement("canvas");
+    bitmap.width = columns;
+    bitmap.height = rows;
+    const ctx = bitmap.getContext("2d");
+    const image = ctx.createImageData(columns, rows);
+    const stops = spectrumColors.map(color => color.slice(1).match(/../g).map(channel => parseInt(channel, 16)));
+    const palette = Array.from({ length: 256 }, (_, i) => {
+      const position = i * (stops.length - 1) / 255;
+      const left = Math.min(stops.length - 2, Math.floor(position));
+      const fraction = position - left;
+      return [...stops[left].map((value, channel) => value + fraction * (stops[left + 1][channel] - value)), 255];
+    });
+    for (let i = 0; i < levels.length; i++) image.data.set(palette[levels[i]], i * 4);
+    ctx.putImageData(image, 0, 0);
+    return bitmap;
+  }
+
+  function drawSpectrum() {
+    const { width, height } = spectrumCanvas.getBoundingClientRect();
+    if (!spectrumVisible() || !width || !height) return;
+    const dpr = devicePixelRatio || 1;
+    spectrumCanvas.width = Math.round(width * dpr);
+    spectrumCanvas.height = Math.round(height * dpr);
+    const ctx = spectrumCanvas.getContext("2d");
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    const left = 58, right = width - 58, top = 12, bottom = height - 40;
+    const bitmap = shownSpectrum?.spectrumBitmap;
+    if (bitmap) ctx.drawImage(bitmap, left, top, right - left, bottom - top);
+    else {
+      ctx.fillStyle = "#eff3f5";
+      ctx.fillRect(left, top, right - left, bottom - top);
+    }
+    ctx.fillStyle = "#465d69";
+    ctx.font = "11px system-ui, sans-serif";
+    ctx.textAlign = "right";
+    for (const hz of [80, 200, 500, 1000, 2000, 5000, 10000, 20000]) {
+      const y = bottom - (bottom - top) * Math.log(hz / SPECTRUM_MIN_HZ) /
+        Math.log(SPECTRUM_MAX_HZ / SPECTRUM_MIN_HZ);
+      ctx.fillText(hz >= 1000 ? hz / 1000 + label("k", "к") : String(hz), left - 6, y + 3);
+    }
+    ctx.save();
+    ctx.translate(13, (top + bottom) / 2);
+    ctx.rotate(-Math.PI / 2);
+    ctx.textAlign = "center";
+    ctx.fillText(label("Frequency (Hz)", "Частота, Гц"), 0, 0);
+    ctx.restore();
+    ctx.textAlign = "center";
+    const ticks = width < 450 ? 2 : 4;
+    for (let tick = 0; tick <= ticks; tick++) {
+      const u = tick / ticks;
+      ctx.fillText(format.format((start + u * (end - start) - data.start) / data.rate),
+        left + u * (right - left), bottom + 15);
+    }
+    ctx.fillText(label("Time (s)", "Время, с"), (left + right) / 2, height - 6);
+    const bar = ctx.createLinearGradient(0, bottom, 0, top);
+    spectrumColors.forEach((color, i) => bar.addColorStop(i / (spectrumColors.length - 1), color));
+    ctx.fillStyle = bar;
+    ctx.fillRect(right + 11, top, 9, bottom - top);
+    ctx.fillStyle = "#465d69";
+    ctx.textAlign = "left";
+    for (const db of [SPECTRUM_FLOOR_DB, -60, -40, -20, 0]) {
+      ctx.fillText(String(db), right + 23, bottom - (bottom - top) * (1 - db / SPECTRUM_FLOOR_DB) + 3);
+    }
+    ctx.fillText(label("dB", "дБ"), right + 23, bottom + 15);
+  }
+
+  function receiveSpectrum(image) {
+    const result = spectrumPending;
+    spectrumPending = null;
+    if (result === (updated || baseline)) result.spectrumBitmap = spectrumRaster(image);
+    updateSpectrum();
+  }
+
+  function updateSpectrum() {
+    if (!spectrumVisible() || !baseline) return;
+    const result = updated || baseline;
+    spectrumCanvas.setAttribute("aria-busy", String(!result.spectrumBitmap));
+    if (result.spectrumBitmap) {
+      if (shownSpectrum !== result) {
+        shownSpectrum = result;
+        drawSpectrum();
+      }
+      return;
+    }
+    if (spectrumPending) return;
+    spectrumPending = result;
+    const input = { signal: result.output, rate: data.rate, start, end };
+    const fallback = () => setTimeout(() => receiveSpectrum(spectrogram(input.signal, input.rate, input.start, input.end)), 0);
+    if (spectrumWorker === undefined) {
+      try {
+        spectrumWorker = new Worker(workerURL);
+        spectrumWorker.onmessage = ({ data }) => receiveSpectrum(data);
+        spectrumWorker.onerror = () => {
+          spectrumWorker.terminate();
+          spectrumWorker = null;
+          spectrumPending = null;
+          updateSpectrum();
+        };
+      } catch {
+        spectrumWorker = null;
+      }
+    }
+    if (spectrumWorker) spectrumWorker.postMessage({ spectrogram: input });
+    else fallback();
+  }
+
+  function drawWaveforms() {
     const phase = dsp.interp(sampleIndices, clock, position);
     const center = clamp(Math.round(phase), first, last);
     const frame = center - data.first;
@@ -640,8 +824,14 @@
       Math.max(baseline.excitationPeak, current.excitationPeak) * 1.06);
     drawPlot(canvases[2], window(baseline.output, referenceSamples), window(current.output, editedSamples),
       Math.max(baseline.outputPeak, current.outputPeak) * 1.06);
+  }
+
+  function draw() {
+    if (!baseline) return;
+    if (waveformDetails.open) drawWaveforms();
     timeSlider.value = (position - start) / (end - start);
-    time.textContent = format.format((position - data.start) / data.rate) + " с";
+    if (spectrumVisible()) spectrumCursor.style.left = (100 * Number(timeSlider.value)) + "%";
+    time.textContent = format.format((position - data.start) / data.rate) + label(" s", " с");
     timeSlider.setAttribute("aria-valuetext", time.textContent);
   }
 
@@ -721,8 +911,8 @@
   }
 
   function updatePlayback() {
-    toggle.textContent = playing ? "Пауза" : "Продолжить";
-    sound.textContent = soundEnabled ? "Выключить звук" : "Послушать результат";
+    toggle.textContent = playing ? label("Pause", "Пауза") : label("Resume", "Продолжить");
+    sound.textContent = soundEnabled ? label("Mute", "Выключить звук") : label("Listen to result", "Послушать результат");
     sound.setAttribute("aria-pressed", String(soundEnabled));
     updateAudio();
     if (playing && seekingPointer === null && visible && !document.hidden && baseline) {
@@ -754,12 +944,13 @@
     updateAudio();
     draw();
     drawResponse();
+    updateSpectrum();
     calculateLatest();
   }
 
   function failure() {
     pending = false;
-    status.textContent = "Не удалось рассчитать графики. Обновите страницу и попробуйте снова.";
+    status.textContent = label("Could not render the plots. Refresh the page to try again.", "Не удалось рассчитать графики. Обновите страницу и попробуйте снова.");
   }
 
   function calculate(offsets, semitones, resonatorOffsets) {
@@ -793,10 +984,11 @@
       updateAudio();
       draw();
       drawResponse();
+      updateSpectrum();
     } else if (requestedPitch !== renderedPitch ||
       !requestedOffsets.every((value, i) => value === renderedOffsets[i]) ||
       !requestedModes.every((value, i) => value === renderedModes[i])) {
-      status.textContent = "Пересчёт…";
+      status.textContent = label("Updating…", "Пересчёт…");
       if (!pending) calculate(requestedOffsets, requestedPitch, requestedModes);
     } else {
       status.textContent = "";
@@ -806,7 +998,7 @@
   function startDemo() {
     if (started) return;
     started = true;
-    status.textContent = "Загрузка графиков…";
+    status.textContent = label("Loading plots…", "Загрузка графиков…");
     try {
       worker = new Worker(workerURL);
       worker.onmessage = ({ data }) => received(data);
@@ -824,6 +1016,72 @@
   for (const control of [focusNote, fullRange, ...sectionToggles]) {
     control.addEventListener("change", () => planes.forEach(plane => plane.paint()));
   }
+  waveformDetails.addEventListener("toggle", () => {
+    if (waveformDetails.open) draw();
+  });
+  function refreshSpectrum() {
+    if (!spectrumVisible()) return;
+    drawSpectrum();
+    updateSpectrum();
+    draw();
+  }
+
+  function pinSpectrum(pinned) {
+    const focusInside = spectrumWindow.contains(document.activeElement);
+    spectrumPinned = pinned;
+    spectrumDrag = null;
+    spectrumPin.setAttribute("aria-pressed", String(pinned));
+    spectrumWindow.classList.toggle("is-floating", pinned);
+    spectrumHandle.hidden = !pinned;
+    if (pinned) panel.append(spectrumWindow);
+    else {
+      spectrumWindow.style.removeProperty("left");
+      spectrumWindow.style.removeProperty("top");
+      spectrumWindow.style.removeProperty("right");
+      spectrumWindow.style.removeProperty("bottom");
+      spectrumSlot.append(spectrumWindow);
+      spectrumDetails.open = true;
+      if (focusInside) spectrumPin.focus({ preventScroll: true });
+    }
+    refreshSpectrum();
+  }
+
+  function placeSpectrum(left, top) {
+    const gap = 8;
+    const headerBottom = document.getElementById("reading-status").getBoundingClientRect().bottom;
+    const viewport = document.documentElement;
+    const { width, height } = spectrumWindow.getBoundingClientRect();
+    const maxLeft = Math.max(gap, viewport.clientWidth - width - gap);
+    const maxTop = Math.max(gap, viewport.clientHeight - height - gap);
+    spectrumWindow.style.left = clamp(left, gap, maxLeft) + "px";
+    spectrumWindow.style.top = clamp(top, Math.min(maxTop, Math.max(gap, headerBottom + gap)), maxTop) + "px";
+    spectrumWindow.style.right = "auto";
+    spectrumWindow.style.bottom = "auto";
+  }
+
+  spectrumPin.addEventListener("click", () => pinSpectrum(!spectrumPinned));
+  spectrumReturn.addEventListener("click", () => pinSpectrum(false));
+  spectrumWindow.addEventListener("keydown", event => {
+    if (event.key === "Escape" && spectrumPinned) pinSpectrum(false);
+  });
+  spectrumHandle.addEventListener("pointerdown", event => {
+    if (spectrumDrag || event.button !== 0 || event.target.closest("button")) return;
+    const { left, top } = spectrumWindow.getBoundingClientRect();
+    spectrumDrag = { id: event.pointerId, x: event.clientX - left, y: event.clientY - top };
+    spectrumHandle.setPointerCapture(event.pointerId);
+  });
+  spectrumHandle.addEventListener("pointermove", event => {
+    if (spectrumDrag?.id !== event.pointerId) return;
+    placeSpectrum(event.clientX - spectrumDrag.x, event.clientY - spectrumDrag.y);
+  });
+  spectrumHandle.addEventListener("lostpointercapture", () => { spectrumDrag = null; });
+  window.addEventListener("resize", () => {
+    if (!spectrumPinned || !spectrumWindow.style.left) return;
+    const { left, top } = spectrumWindow.getBoundingClientRect();
+    placeSpectrum(left, top);
+  });
+  spectrumDetails.addEventListener("toggle", refreshSpectrum);
+  new ResizeObserver(drawSpectrum).observe(spectrumCanvas);
   pitch.addEventListener("change", () => {
     requestedPitch = Number(pitch.value) - data.midi;
     calculateLatest();
@@ -871,7 +1129,7 @@
         await audioContext.resume();
       } catch {
         soundEnabled = false;
-        status.textContent = "Не удалось включить звук.";
+        status.textContent = label("Could not start audio playback.", "Не удалось включить звук.");
       }
     }
     updatePlayback();
